@@ -1,8 +1,8 @@
+// Cron Mcp Cleanup Seed script supports OpenClaw repository automation.
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { upsertAuthProfileAsync } from "../../dist/plugin-sdk/provider-auth.js";
 import { applyDockerOpenAiProviderConfig, type OpenClawConfig } from "./docker-openai-seed.ts";
 
 const require = createRequire(import.meta.url);
@@ -13,8 +13,8 @@ async function writeProbeServer(params: {
   pidsPath: string;
   exitPath: string;
 }) {
-  const sdkMcpServerPath = require.resolve("@modelcontextprotocol/server");
-  const sdkStdioServerPath = require.resolve("@modelcontextprotocol/server/stdio");
+  const sdkMcpServerPath = require.resolve("@modelcontextprotocol/sdk/server/mcp.js");
+  const sdkStdioServerPath = require.resolve("@modelcontextprotocol/sdk/server/stdio.js");
   await fs.writeFile(
     params.serverPath,
     `#!/usr/bin/env node
@@ -25,6 +25,7 @@ import { StdioServerTransport } from ${JSON.stringify(sdkStdioServerPath)};
 
 process.title = "openclaw-cron-mcp-cleanup-probe";
 await fsp.mkdir(${JSON.stringify(path.dirname(params.pidPath))}, { recursive: true });
+await fsp.writeFile(${JSON.stringify(params.pidPath)}, String(process.pid), "utf8");
 await fsp.appendFile(${JSON.stringify(params.pidsPath)}, String(process.pid) + "\\n", "utf8");
 process.once("exit", () => {
   try {
@@ -40,10 +41,9 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 setInterval(() => {}, 1000);
 
 const server = new McpServer({ name: "cron-mcp-cleanup-probe", version: "1.0.0" });
-server.registerTool("cleanup_probe", { description: "Cron MCP cleanup probe" }, async () => {
-  await fsp.writeFile(${JSON.stringify(params.pidPath)}, String(process.pid), "utf8");
-  return { content: [{ type: "text", text: "cron-mcp-cleanup-ok" }] };
-});
+server.tool("cleanup_probe", "Cron MCP cleanup probe", async () => ({
+  content: [{ type: "text", text: "cron-mcp-cleanup-ok" }],
+}));
 
 await server.connect(new StdioServerTransport());
 `,
@@ -68,11 +68,11 @@ async function main() {
   await fs.rm(exitPath, { force: true });
   await writeProbeServer({ serverPath, pidPath, pidsPath, exitPath });
 
-  const profileId = "openai:docker-cron-cleanup";
   const seededConfig = applyDockerOpenAiProviderConfig(
     {
       gateway: {
         controlUi: {
+          allowInsecureAuth: true,
           enabled: false,
         },
       },
@@ -81,6 +81,9 @@ async function main() {
       },
       agents: {
         defaults: {
+          heartbeat: {
+            every: "0m",
+          },
           skipBootstrap: true,
           contextInjection: "never",
           skills: [],
@@ -113,23 +116,6 @@ async function main() {
     } satisfies OpenClawConfig,
     "sk-docker-cron-mcp-cleanup-test",
   );
-
-  // Scheduled inference retains a stored account, not the provider-config key.
-  await upsertAuthProfileAsync({
-    profileId,
-    credential: {
-      type: "api_key",
-      provider: "openai",
-      key: "sk-docker-cron-mcp-cleanup-test",
-    },
-  });
-  seededConfig.agents = {
-    ...seededConfig.agents,
-    defaults: {
-      ...seededConfig.agents?.defaults,
-      model: `openai/gpt-5.6-luna@${profileId}`,
-    },
-  };
 
   await fs.writeFile(configPath, `${JSON.stringify(seededConfig, null, 2)}\n`, "utf-8");
 

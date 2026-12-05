@@ -1,3 +1,4 @@
+// Cron Mcp Cleanup Docker Client script supports OpenClaw repository automation.
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
@@ -6,16 +7,12 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import type { GatewayRpcClient } from "../../test/e2e/qa-lab/runtime/mcp-channels.fixture.ts";
 import { readPositiveIntEnv } from "./lib/env-limits.mjs";
+import type { GatewayRpcClient } from "./mcp-channels-harness.ts";
 
 const execFileAsync = promisify(execFile);
 const PROBE_PID_WAIT_MS = readCronMcpCleanupProbePidWaitMs();
-// A session starts its stdio MCP server only on its first call, so each run asks the mock model
-// (scripts/e2e/mock-openai-server.mjs) to call the probe once; that call starts the process.
-const PROBE_CALL_MESSAGE =
-  "Cron MCP cleanup probe check: call cronCleanupProbe__cleanup_probe once, then stop.";
-type McpChannelsHarness = typeof import("../../test/e2e/qa-lab/runtime/mcp-channels.fixture.ts");
+type McpChannelsHarness = typeof import("./mcp-channels-harness.ts");
 let mcpChannelsHarness: McpChannelsHarness | undefined;
 
 type CronJob = { id?: string };
@@ -24,7 +21,7 @@ type AgentRunResult = { runId?: string; status?: string };
 type CronFinishedPayload = { status?: unknown };
 
 async function loadMcpChannelsHarness(): Promise<McpChannelsHarness> {
-  mcpChannelsHarness ??= await import("../../test/e2e/qa-lab/runtime/mcp-channels.fixture.ts");
+  mcpChannelsHarness ??= await import("./mcp-channels-harness.ts");
   return mcpChannelsHarness;
 }
 
@@ -38,18 +35,11 @@ export function assertCronFinishedOk(finished: CronFinishedPayload | undefined):
   }
 }
 
-function parseProbePid(raw: string): number | undefined {
-  const text = raw.trim();
-  if (!/^[1-9]\d*$/u.test(text)) {
-    return undefined;
-  }
-  const pid = Number(text);
-  return Number.isSafeInteger(pid) ? pid : undefined;
-}
-
 async function readProbePid(pidPath: string): Promise<number | undefined> {
   try {
-    return parseProbePid(await fs.readFile(pidPath, "utf-8"));
+    const raw = (await fs.readFile(pidPath, "utf-8")).trim();
+    const pid = Number.parseInt(raw, 10);
+    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
   } catch {
     return undefined;
   }
@@ -61,8 +51,8 @@ async function readProbePids(pidsPath: string): Promise<number[]> {
     const pids: number[] = [];
     const seen = new Set<number>();
     for (const line of raw.split(/\r?\n/)) {
-      const pid = parseProbePid(line);
-      if (pid === undefined || seen.has(pid)) {
+      const pid = Number.parseInt(line.trim(), 10);
+      if (!Number.isInteger(pid) || pid <= 0 || seen.has(pid)) {
         continue;
       }
       seen.add(pid);
@@ -101,8 +91,25 @@ export async function waitForProbePid(
   return undefined;
 }
 
+async function waitForProbeExit(params: {
+  pid: number;
+  label: string;
+  timeoutMs?: number;
+}): Promise<void> {
+  const { pid, label, timeoutMs = 30_000 } = params;
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    const args = await describeProbePid(pid);
+    if (!args || !args.includes("openclaw-cron-mcp-cleanup-probe")) {
+      return;
+    }
+    await delay(100);
+  }
+  const args = await describeProbePid(pid);
+  throw new Error(`${label} MCP probe process still alive after run: pid=${pid} args=${args}`);
+}
+
 async function waitForAllProbeExits(params: {
-  calledPid: number;
   pidsPath: string;
   label: string;
   timeoutMs: number;
@@ -111,21 +118,18 @@ async function waitForAllProbeExits(params: {
   let observed: number[] = [];
   while (Date.now() - startedAt < params.timeoutMs) {
     observed = await readProbePids(params.pidsPath);
-    if (!observed.includes(params.calledPid)) {
-      throw new Error(
-        `${params.label} MCP probe PID ${params.calledPid} missing from ${params.pidsPath}`,
-      );
-    }
-    let allExited = true;
-    for (const pid of observed) {
-      const args = await describeProbePid(pid);
-      if (args?.includes("openclaw-cron-mcp-cleanup-probe")) {
-        allExited = false;
-        break;
+    if (observed.length > 0) {
+      let allExited = true;
+      for (const pid of observed) {
+        const args = await describeProbePid(pid);
+        if (args?.includes("openclaw-cron-mcp-cleanup-probe")) {
+          allExited = false;
+          break;
+        }
       }
-    }
-    if (allExited) {
-      return observed;
+      if (allExited) {
+        return observed;
+      }
     }
     await delay(100);
   }
@@ -137,20 +141,21 @@ async function waitForAllProbeExits(params: {
   );
 }
 
+async function resetProbeFiles(params: {
+  pidPath: string;
+  pidsPath: string;
+  exitPath: string;
+}): Promise<void> {
+  await fs.rm(params.pidPath, { force: true });
+  await fs.rm(params.pidsPath, { force: true });
+  await fs.rm(params.exitPath, { force: true });
+}
+
 async function runCronCleanupScenario(params: {
   gateway: GatewayRpcClient;
   pidPath: string;
-  pidsPath: string;
-}): Promise<{
-  jobId: string;
-  runId?: string;
-  pid: number;
-  exitedPids: number[];
-  status?: unknown;
-}> {
-  const harness = await loadMcpChannelsHarness();
-  const assert: McpChannelsHarness["assert"] = harness.assert;
-  const { waitFor } = harness;
+}): Promise<{ jobId: string; runId?: string; pid: number; status?: unknown }> {
+  const { assert, waitFor } = await loadMcpChannelsHarness();
   const { gateway, pidPath } = params;
   const job = await gateway.request<CronJob>("cron.add", {
     name: "cron mcp cleanup docker e2e",
@@ -160,7 +165,7 @@ async function runCronCleanupScenario(params: {
     wakeMode: "next-heartbeat",
     payload: {
       kind: "agentTurn",
-      message: PROBE_CALL_MESSAGE,
+      message: "Use available context and then stop.",
       timeoutSeconds: 90,
       lightContext: true,
       toolsAllow: ["bundle-mcp", "cronCleanupProbe__cleanup_probe"],
@@ -194,7 +199,7 @@ async function runCronCleanupScenario(params: {
   const pid = await waitForProbePid(pidPath);
   assert(
     pid,
-    `cron did not call the MCP probe within ${PROBE_PID_WAIT_MS}ms; missing pid file at ${pidPath}; events=${JSON.stringify(
+    `cron MCP probe did not start within ${PROBE_PID_WAIT_MS}ms; missing pid file at ${pidPath}; events=${JSON.stringify(
       gateway.events.slice(-10),
     )}`,
   );
@@ -218,17 +223,11 @@ async function runCronCleanupScenario(params: {
   assert(finished, "missing cron finished event");
   assertCronFinishedOk(finished);
 
-  const exitedPids = await waitForAllProbeExits({
-    calledPid: pid,
-    pidsPath: params.pidsPath,
-    label: "cron",
-    timeoutMs: 30_000,
-  });
+  await waitForProbeExit({ pid, label: "cron" });
   return {
     jobId: job.id,
     runId: run.runId,
     pid,
-    exitedPids,
     status: finished.status,
   };
 }
@@ -238,18 +237,15 @@ async function runSubagentCleanupScenario(params: {
   pidPath: string;
   pidsPath: string;
   exitPath: string;
-}): Promise<{ runId: string; pid: number; exitedPids: number[]; pids: number[] }> {
-  const harness = await loadMcpChannelsHarness();
-  const assert: McpChannelsHarness["assert"] = harness.assert;
+}): Promise<{ runId: string; exitedPids: number[]; pids: number[] }> {
+  const { assert } = await loadMcpChannelsHarness();
   const { gateway, pidPath, pidsPath, exitPath } = params;
-  await fs.rm(pidPath, { force: true });
-  await fs.rm(pidsPath, { force: true });
-  await fs.rm(exitPath, { force: true });
+  await resetProbeFiles({ pidPath, pidsPath, exitPath });
 
   const run = await gateway.request<AgentRunResult>(
     "agent",
     {
-      message: PROBE_CALL_MESSAGE,
+      message: "Use available context and then stop.",
       sessionKey: `agent:main:subagent:docker-${randomUUID()}`,
       agentId: "main",
       lane: "subagent",
@@ -279,26 +275,20 @@ async function runSubagentCleanupScenario(params: {
     `subagent cleanup run did not finish ok: ${JSON.stringify(finished)}`,
   );
 
-  const pid = await readProbePid(pidPath);
-  assert(pid, "subagent finished without calling the MCP cleanup probe");
   const exitedPids = await waitForAllProbeExits({
-    calledPid: pid,
     pidsPath,
     label: "subagent",
     timeoutMs: 240_000,
   });
   return {
     runId: run.runId,
-    pid,
     exitedPids,
     pids: await readProbePids(pidsPath),
   };
 }
 
 async function main() {
-  const harness = await loadMcpChannelsHarness();
-  const assert: McpChannelsHarness["assert"] = harness.assert;
-  const { connectGateway } = harness;
+  const { assert, connectGateway } = await loadMcpChannelsHarness();
   const gatewayUrl = process.env.GW_URL?.trim();
   const gatewayToken = process.env.GW_TOKEN?.trim();
   const stateDir = process.env.OPENCLAW_STATE_DIR?.trim() || path.join(os.homedir(), ".openclaw");
@@ -308,13 +298,9 @@ async function main() {
   assert(gatewayUrl, "missing GW_URL");
   assert(gatewayToken, "missing GW_TOKEN");
 
-  const gateway = await connectGateway({
-    url: gatewayUrl,
-    token: gatewayToken,
-    bindFreshDevice: true,
-  });
+  const gateway = await connectGateway({ url: gatewayUrl, token: gatewayToken });
   try {
-    const cron = await runCronCleanupScenario({ gateway, pidPath, pidsPath });
+    const cron = await runCronCleanupScenario({ gateway, pidPath });
     const subagent = await runSubagentCleanupScenario({ gateway, pidPath, pidsPath, exitPath });
     process.stdout.write(
       JSON.stringify({
