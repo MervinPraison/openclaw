@@ -33,70 +33,6 @@ docker_e2e_resolve_image() {
   printf '%s\n' "$default_image"
 }
 
-docker_e2e_read_nonnegative_decimal_env() {
-  local name="${1:?missing environment variable name}"
-  local fallback="${2:?missing fallback value}"
-  local value="${!name-}"
-  if [ -z "${!name+x}" ]; then
-    value="$fallback"
-  fi
-  if [[ ! "$value" =~ ^(0|[1-9][0-9]*)(\.[0-9]+)?$ ]]; then
-    echo "invalid $name: $value" >&2
-    return 2
-  fi
-  local integer_part="${value%%.*}"
-  local fractional_part=""
-  if [[ "$value" == *.* ]]; then
-    fractional_part="${value#*.}"
-  fi
-  # These suite knobs are human-authored resource/time ceilings. Reject
-  # pathological decimal strings before Docker setup instead of failing later.
-  if [ "${#integer_part}" -gt 9 ] || [ "${#fractional_part}" -gt 6 ]; then
-    echo "invalid $name: $value" >&2
-    return 2
-  fi
-  printf '%s\n' "$value"
-}
-
-docker_e2e_read_tcp_port_env() {
-  local name="${1:?missing environment variable name}"
-  local fallback="${2:?missing fallback value}"
-  local value="${!name-}"
-  if [ -z "${!name+x}" ]; then
-    value="$fallback"
-  fi
-  if [[ ! "$value" =~ ^[0-9]+$ ]]; then
-    echo "invalid $name: $value" >&2
-    return 2
-  fi
-  local decimal_value=$((10#$value))
-  if [ "$decimal_value" -lt 1 ] || [ "$decimal_value" -gt 65535 ]; then
-    echo "invalid $name: $value" >&2
-    return 2
-  fi
-  printf '%s\n' "$value"
-}
-
-docker_e2e_cron_requester_image_definition() {
-  local base_image="${1:?missing functional image reference}"
-  local base_id="${2:?missing functional image ID}"
-  local context="${3:?missing image context}"
-  if [[ ! "$base_id" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-    echo "Invalid cron requester functional image ID: $base_id" >&2
-    return 2
-  fi
-  local playwright_core_version
-  playwright_core_version="$(node -p 'require(process.argv[1]).dependencies["playwright-core"]' "$ROOT_DIR/extensions/browser/package.json")" || return $?
-  printf '%s\n' \
-    "FROM $base_image" \
-    'USER root' \
-    "ARG EXPECTED_PLAYWRIGHT_CORE=$playwright_core_version" \
-    'ENV PLAYWRIGHT_BROWSERS_PATH=/home/appuser/.cache/ms-playwright' \
-    'RUN test "$(node -p '\''require("/app/node_modules/playwright-core/package.json").version'\'')" = "$EXPECTED_PLAYWRIGHT_CORE"  && mkdir -p "$PLAYWRIGHT_BROWSERS_PATH"  && DEBIAN_FRONTEND=noninteractive node /app/node_modules/playwright-core/cli.js install --with-deps chromium  && chown -R appuser:appuser "$PLAYWRIGHT_BROWSERS_PATH"' \
-    'USER appuser' > "$context/Dockerfile" || return $?
-  node -e 'const fs=require("node:fs"),crypto=require("node:crypto");process.stdout.write("openclaw-cron-requester-browser:"+crypto.createHash("sha256").update(process.argv[2]).update("\0").update(fs.readFileSync(process.argv[1])).digest("hex")+"\n")' "$context/Dockerfile" "$base_id"
-}
-
 docker_e2e_build_or_reuse() {
   local image_name="$1"
   local label="$2"
@@ -113,10 +49,6 @@ docker_e2e_build_or_reuse() {
   if [ "${OPENCLAW_SKIP_DOCKER_BUILD:-0}" = "1" ] || [ "$skip_build" = "1" ]; then
     echo "Reusing Docker image: $image_name"
     if ! docker_e2e_docker_cmd image inspect "$image_name" >/dev/null 2>&1; then
-      if [ "${OPENCLAW_DOCKER_E2E_REQUIRE_LOCAL_IMAGE:-0}" = "1" ]; then
-        echo "Required local Docker E2E image not found: $image_name" >&2
-        return 1
-      fi
       echo "Docker image not found locally; pulling: $image_name"
       if docker_e2e_docker_cmd pull "$image_name"; then
         return 0
@@ -157,7 +89,6 @@ docker_e2e_build_or_reuse() {
     # The Dockerfile never sees repo sources as app input; functional installs
     # exactly this tarball through a named BuildKit context.
     build_args+=(--build-context "openclaw_package=$package_context")
-    build_args+=(--build-arg "OPENCLAW_FS_SAFE_NATIVE_CONTRACT=${OPENCLAW_FS_SAFE_NATIVE_CONTRACT:-required}")
   fi
   build_args+=(-t "$image_name" -f "$dockerfile" "$context")
   local build_status=0
@@ -171,30 +102,10 @@ docker_e2e_build_or_reuse() {
   return "$build_status"
 }
 
-docker_e2e_test_state_entrypoint() {
-  local extension entrypoint
-  for extension in mts mjs; do
-    entrypoint="$ROOT_DIR/scripts/lib/openclaw-test-state.$extension"
-    if [ -f "$entrypoint" ]; then
-      printf '%s\n' "$entrypoint"
-      return 0
-    fi
-  done
-
-  echo "OpenClaw test-state entrypoint not found under $ROOT_DIR/scripts/lib" >&2
-  return 1
-}
-
-docker_e2e_run_test_state() {
-  local entrypoint
-  entrypoint="$(docker_e2e_test_state_entrypoint)" || return
-  node "$entrypoint" "$@"
-}
-
 docker_e2e_test_state_shell_b64() {
   local label="${1:?missing test-state label}"
   local scenario="${2:-empty}"
-  docker_e2e_run_test_state shell \
+  node "$ROOT_DIR/scripts/lib/openclaw-test-state.mjs" shell \
     --label "$label" \
     --scenario "$scenario" |
     base64 |
@@ -202,7 +113,7 @@ docker_e2e_test_state_shell_b64() {
 }
 
 docker_e2e_test_state_function_b64() {
-  docker_e2e_run_test_state shell-function |
+  node "$ROOT_DIR/scripts/lib/openclaw-test-state.mjs" shell-function |
     base64 |
     tr -d '\n'
 }
