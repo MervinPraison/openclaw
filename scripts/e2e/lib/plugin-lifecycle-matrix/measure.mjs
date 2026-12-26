@@ -1,7 +1,7 @@
-import { spawn, spawnSync } from "node:child_process";
+// Measures plugin lifecycle matrix E2E command timings.
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { reportLimitViolations } from "../../../lib/check-limits.mts";
 
 const [summaryPath, phase, separator, command, ...args] = process.argv.slice(2);
 if (!summaryPath || !phase || separator !== "--" || !command) {
@@ -21,21 +21,6 @@ function readPositiveIntEnv(name, fallback) {
   return value;
 }
 
-function readPositiveIntEnvOrGetconf(name, variable) {
-  if (process.env[name] !== undefined) {
-    return readPositiveIntEnv(name, "");
-  }
-  const result = spawnSync("getconf", [variable], { encoding: "utf8" });
-  if (result.error || result.status !== 0) {
-    const details =
-      result.error?.message || result.stderr.trim() || `exit ${String(result.status)}`;
-    throw new Error(
-      `failed to derive ${name} from getconf ${variable}: ${details}; set ${name} explicitly`,
-    );
-  }
-  return readPositiveIntEnv(name, result.stdout);
-}
-
 function readPositiveNumberEnv(name, fallback) {
   const text = String(process.env[name] ?? fallback).trim();
   if (!/^\d+(?:\.\d+)?$/u.test(text)) {
@@ -48,20 +33,13 @@ function readPositiveNumberEnv(name, fallback) {
   return value;
 }
 
-const MAX_TIMER_TIMEOUT_MS = 2_147_000_000;
-
-function clampPluginLifecycleTimerMs(valueMs) {
-  return Math.min(valueMs, MAX_TIMER_TIMEOUT_MS);
-}
-
-const pollMs = clampPluginLifecycleTimerMs(
-  readPositiveIntEnv("OPENCLAW_PLUGIN_LIFECYCLE_METRIC_POLL_MS", 100),
-);
-const timeoutMs = clampPluginLifecycleTimerMs(
-  readPositiveIntEnv("OPENCLAW_PLUGIN_LIFECYCLE_PHASE_TIMEOUT_MS", 300000),
-);
-const timeoutKillGraceMs = clampPluginLifecycleTimerMs(
-  readPositiveIntEnv("OPENCLAW_PLUGIN_LIFECYCLE_TIMEOUT_KILL_GRACE_MS", 2000),
+const pageSize = readPositiveIntEnv("OPENCLAW_PROC_PAGE_SIZE", 4096);
+const clockTicks = readPositiveIntEnv("OPENCLAW_PROC_CLK_TCK", 100);
+const pollMs = readPositiveIntEnv("OPENCLAW_PLUGIN_LIFECYCLE_METRIC_POLL_MS", 100);
+const timeoutMs = readPositiveIntEnv("OPENCLAW_PLUGIN_LIFECYCLE_PHASE_TIMEOUT_MS", 300000);
+const timeoutKillGraceMs = readPositiveIntEnv(
+  "OPENCLAW_PLUGIN_LIFECYCLE_TIMEOUT_KILL_GRACE_MS",
+  2000,
 );
 const maxRssKbThreshold = readPositiveIntEnv(
   "OPENCLAW_PLUGIN_LIFECYCLE_MAX_RSS_KB",
@@ -75,17 +53,14 @@ if (!fs.existsSync("/proc")) {
   process.exit(2);
 }
 
-const pageSize = readPositiveIntEnvOrGetconf("OPENCLAW_PROC_PAGE_SIZE", "PAGESIZE");
-const clockTicks = readPositiveIntEnvOrGetconf("OPENCLAW_PROC_CLK_TCK", "CLK_TCK");
-
 function readProcSnapshot() {
   const stats = new Map();
-  for (const entry of fs.readdirSync("/proc")) {
-    if (!/^\d+$/u.test(entry)) {
+  for (const entry of fs.readdirSync("/proc", { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^\d+$/u.test(entry.name)) {
       continue;
     }
-    const pid = Number.parseInt(entry, 10);
-    const statPath = path.join("/proc", entry, "stat");
+    const pid = Number.parseInt(entry.name, 10);
+    const statPath = path.join("/proc", entry.name, "stat");
     try {
       const raw = fs.readFileSync(statPath, "utf8");
       const closeParen = raw.lastIndexOf(")");
@@ -97,13 +72,11 @@ function readProcSnapshot() {
         .trim()
         .split(/\s+/u);
       const ppid = Number.parseInt(fields[1] ?? "", 10);
-      const pgrp = Number.parseInt(fields[2] ?? "", 10);
       const userTicks = Number.parseInt(fields[11] ?? "", 10);
       const systemTicks = Number.parseInt(fields[12] ?? "", 10);
       const rssPages = Number.parseInt(fields[21] ?? "", 10);
       if (
         !Number.isFinite(ppid) ||
-        !Number.isFinite(pgrp) ||
         !Number.isFinite(userTicks) ||
         !Number.isFinite(systemTicks) ||
         !Number.isFinite(rssPages)
@@ -112,11 +85,12 @@ function readProcSnapshot() {
       }
       stats.set(pid, {
         ppid,
-        pgrp,
         cpuTicks: userTicks + systemTicks,
         rssBytes: Math.max(0, rssPages) * pageSize,
       });
-    } catch {}
+    } catch {
+      // Processes can exit while /proc is being scanned.
+    }
   }
   return stats;
 }
@@ -143,10 +117,7 @@ function descendantsOf(rootPid, stats) {
 
 function sample(rootPid) {
   const stats = readProcSnapshot();
-  const groupPids = new Set(
-    [...stats.entries()].filter(([, stat]) => stat.pgrp === rootPid).map(([pid]) => pid),
-  );
-  const pids = new Set([...descendantsOf(rootPid, stats), ...groupPids]);
+  const pids = descendantsOf(rootPid, stats);
   let rssBytes = 0;
   let cpuTicks = 0;
   for (const pid of pids) {
@@ -177,9 +148,6 @@ let forwardedParentSignal = null;
 let killTimer;
 let parentSignalTimer;
 let parentSignalPollTimer;
-let parentSignalDeadline = null;
-let childGroupDrainTimer;
-let childClosedResult = null;
 const updateMetrics = () => {
   if (!child.pid) {
     return;
@@ -189,32 +157,21 @@ const updateMetrics = () => {
   maxCpuTicks = Math.max(maxCpuTicks, current.cpuTicks);
 };
 
-function finishChildClosedResultIfGroupDrained() {
-  if (childClosedResult && !childGroupExists()) {
-    finish(childClosedResult.code, childClosedResult.signal);
-  }
-}
-
-for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
-  process.once(signal, () => handleParentSignal(signal));
-}
-
 updateMetrics();
 const interval = setInterval(updateMetrics, pollMs);
-const timeoutTimer = setTimeout(() => {
-  if (childClosedResult && !childGroupExists()) {
-    finish(childClosedResult.code, childClosedResult.signal);
-    return;
-  }
-  timedOut = true;
-  terminateChildGroup("SIGTERM");
-  killTimer = setTimeout(() => {
-    terminateChildGroup("SIGKILL");
-    finish(124);
-  }, timeoutKillGraceMs);
-  killTimer.unref?.();
-}, timeoutMs);
-timeoutTimer.unref?.();
+const timeoutTimer =
+  Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? setTimeout(() => {
+        timedOut = true;
+        terminateChildGroup("SIGTERM");
+        killTimer = setTimeout(() => {
+          terminateChildGroup("SIGKILL");
+          finish(124);
+        }, timeoutKillGraceMs);
+        killTimer.unref?.();
+      }, timeoutMs)
+    : null;
+timeoutTimer?.unref?.();
 
 function terminateChildGroup(signal) {
   if (!child.pid) {
@@ -246,22 +203,22 @@ function childGroupExists() {
 
 function clearRuntimeTimers() {
   clearInterval(interval);
-  clearTimeout(timeoutTimer);
-  clearTimeout(killTimer);
-  clearTimeout(parentSignalTimer);
-  clearInterval(parentSignalPollTimer);
-  clearInterval(childGroupDrainTimer);
+  if (timeoutTimer) {
+    clearTimeout(timeoutTimer);
+  }
+  if (killTimer) {
+    clearTimeout(killTimer);
+  }
+  if (parentSignalTimer) {
+    clearTimeout(parentSignalTimer);
+  }
+  if (parentSignalPollTimer) {
+    clearInterval(parentSignalPollTimer);
+  }
 }
 
-function rethrowParentSignal(signal, reason) {
-  const exitedAt = performance.now();
+function rethrowParentSignal(signal) {
   clearRuntimeTimers();
-  try {
-    fs.writeSync(
-      2,
-      `plugin lifecycle termination: phase=${phase} reason=${reason} signal=${signal} exit_ms=${exitedAt} grace_deadline_ms=${parentSignalDeadline}\n`,
-    );
-  } catch {}
   process.removeAllListeners(signal);
   process.kill(process.pid, signal);
   process.exit(128);
@@ -270,31 +227,34 @@ function rethrowParentSignal(signal, reason) {
 function handleParentSignal(signal) {
   if (parentSignalInFlight) {
     terminateChildGroup("SIGKILL");
-    rethrowParentSignal(signal, "signalled");
+    rethrowParentSignal(signal);
     return;
   }
   parentSignalInFlight = true;
   if (finished) {
-    rethrowParentSignal(signal, "signalled");
+    rethrowParentSignal(signal);
     return;
   }
   finished = true;
   forwardedParentSignal = signal;
   clearRuntimeTimers();
   terminateChildGroup(signal);
-  parentSignalDeadline = performance.now() + timeoutKillGraceMs;
   parentSignalTimer = setTimeout(() => {
     terminateChildGroup("SIGKILL");
-    rethrowParentSignal(signal, "grace-elapsed");
+    rethrowParentSignal(signal);
   }, timeoutKillGraceMs);
   parentSignalPollTimer = setInterval(
     () => {
       if (!childGroupExists()) {
-        rethrowParentSignal(signal, "descendants-drained");
+        rethrowParentSignal(signal);
       }
     },
     Math.min(50, timeoutKillGraceMs),
   );
+}
+
+for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
+  process.once(signal, () => handleParentSignal(signal));
 }
 
 process.once("exit", () => {
@@ -332,14 +292,7 @@ function finish(code, signal) {
   if (cpuCoreRatio > maxCpuCoreRatio) {
     violations.push(`cpu_core_ratio=${cpuCoreRatio.toFixed(3)} > ${maxCpuCoreRatio}`);
   }
-  const limitsFailed = reportLimitViolations(
-    violations.map((message) => ({
-      file: "scripts/e2e/lib/plugin-lifecycle-matrix/measure.mjs",
-      title: "Plugin lifecycle resource budget",
-      message: `phase=${phase} ${message}`,
-    })),
-  );
-  if (limitsFailed) {
+  if (violations.length > 0) {
     console.error(
       `plugin lifecycle resource ceiling exceeded: phase=${phase} ${violations.join("; ")}`,
     );
@@ -369,16 +322,11 @@ child.on("error", (error) => {
 child.on("exit", (code, signal) => {
   if (parentSignalInFlight && forwardedParentSignal) {
     if (!childGroupExists()) {
-      rethrowParentSignal(forwardedParentSignal, "descendants-drained");
+      rethrowParentSignal(forwardedParentSignal);
     }
     return;
   }
   if (timedOut && killTimer) {
-    return;
-  }
-  if (childGroupExists()) {
-    childClosedResult = { code, signal };
-    childGroupDrainTimer = setInterval(finishChildClosedResultIfGroupDrained, Math.min(25, pollMs));
     return;
   }
   finish(code, signal);

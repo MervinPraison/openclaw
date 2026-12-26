@@ -1,4 +1,5 @@
 #!/usr/bin/env -S node --import tsx
+// Prepare Codex Ci Auth script supports OpenClaw repository automation.
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -68,6 +69,9 @@ export function patchCodexAuthForCi(auth: CodexAuthJson): {
       ...auth,
       tokens: {
         ...tokens,
+        // Newer Codex app-server builds read ChatGPT account metadata from
+        // id_token claims. Older local auth files can have the same value only
+        // at tokens.account_id, so patch the staged Docker copy for CI.
         id_token: stringifyJwt({
           ...jwt,
           payload: {
