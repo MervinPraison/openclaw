@@ -1,11 +1,10 @@
+// Shared filesystem helpers for runtime postbuild scripts.
 import fs from "node:fs";
 import { dirname } from "node:path";
 
-export const CLI_DIAGNOSTIC_COMPANIONS = [
-  "cli-process-diagnostics.test-support.cjs",
-  "cli-process-tree.test-support.cjs",
-];
-
+/**
+ * Writes text only when contents changed and returns whether a write happened.
+ */
 export function writeTextFileIfChanged(filePath, contents) {
   const next = String(contents);
   try {
@@ -13,12 +12,17 @@ export function writeTextFileIfChanged(filePath, contents) {
     if (current === next) {
       return false;
     }
-  } catch {}
+  } catch {
+    // Write the file when it does not exist or cannot be read.
+  }
   fs.mkdirSync(dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, next, "utf8");
   return true;
 }
 
+/**
+ * Removes one file if present, treating missing paths as success.
+ */
 export function removeFileIfExists(filePath) {
   try {
     fs.rmSync(filePath, { force: true });
@@ -28,6 +32,9 @@ export function removeFileIfExists(filePath) {
   }
 }
 
+/**
+ * Removes a file or directory tree if present.
+ */
 export function removePathIfExists(filePath) {
   try {
     fs.rmSync(filePath, { recursive: true, force: true });
